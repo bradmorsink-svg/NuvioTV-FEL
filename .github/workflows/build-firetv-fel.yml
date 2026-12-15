@@ -1,0 +1,44 @@
+name: Build Fire TV FEL APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Apply Fire TV FEL patch
+        run: git apply nuvio-arc-firetv-cube3-fel.patch
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK 36, CMake, and NDK 29
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "cmake;3.22.1" \
+            "ndk;29.0.14206865"
+
+      - name: Build armeabi-v7a APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleFullDebug -PnuvioAppIdSuffix=.fel --no-daemon
+
+      - name: Verify FEL native libraries in APK
+        run: |
+          unzip -l app/build/outputs/apk/full/debug/app-full-armeabi-v7a-debug.apk | grep -E "libnuvio_firetv_fel\.so|libdvfelplay\.so"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-arc-firetv-cube3-fel-apk
+          path: app/build/outputs/apk/full/debug/app-full-armeabi-v7a-debug.apk
