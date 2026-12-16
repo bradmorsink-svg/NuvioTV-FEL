@@ -1,0 +1,347 @@
+diff --git a/app/src/main/java/com/nuvio/tv/data/local/PlayerSettingsDataStore.kt b/app/src/main/java/com/nuvio/tv/data/local/PlayerSettingsDataStore.kt
+index 582e533..8e8a4d6 100644
+--- a/app/src/main/java/com/nuvio/tv/data/local/PlayerSettingsDataStore.kt
++++ b/app/src/main/java/com/nuvio/tv/data/local/PlayerSettingsDataStore.kt
+@@ -354,6 +354,7 @@ data class PlayerSettings(
+     val tunnelingEnabled: Boolean = false,
+     val forceOpticalPassthrough: Boolean = false,
+     val useSystemPassthrough: Boolean = false,
++    val steadyAudioClock: Boolean = true,
+     val dtsHdTvPassthrough: Boolean = false,
+     val surroundFormatMode: SurroundFormatMode = SurroundFormatMode.AUTO,
+     val surroundChannelTarget: SurroundChannelTarget = SurroundChannelTarget.AUTO,
+@@ -939,6 +940,7 @@ class PlayerSettingsDataStore @Inject constructor(
+     private val allowDtshdPassthroughKey = booleanPreferencesKey("allow_dtshd_passthrough")
+     private val allowDtshdPassthroughLegacyKey = booleanPreferencesKey("allow_dts_hd_passthrough")
+     private val useSystemPassthroughKey = booleanPreferencesKey("use_system_passthrough")
++    private val steadyAudioClockKey = booleanPreferencesKey("steady_audio_clock")
+     private val dtsHdTvPassthroughKey = booleanPreferencesKey("dts_hd_tv_passthrough")
+     private val surroundFormatModeKey = stringPreferencesKey("surround_format_mode")
+     private val surroundChannelTargetKey = stringPreferencesKey("surround_channel_target")
+@@ -1471,6 +1473,9 @@ class PlayerSettingsDataStore @Inject constructor(
+                 tunnelingEnabled = prefs.typed(tunnelingEnabledKey) ?: false,
+                 forceOpticalPassthrough = prefs.typed(forceOpticalPassthroughKey) ?: false,
+                 useSystemPassthrough = prefs.typed(useSystemPassthroughKey) ?: false,
++                steadyAudioClock = (prefs.typed(steadyAudioClockKey) ?: true).also {
++                    com.nuvio.tv.ui.screens.player.SteadyAudioClock.enabledByPreference = it
++                },
+                 dtsHdTvPassthrough = prefs.typed(dtsHdTvPassthroughKey) ?: false,
+                 surroundFormatMode = storedSurroundFormatMode(
+                     storedMode = prefs.typed(surroundFormatModeKey),
+@@ -1905,6 +1910,13 @@ class PlayerSettingsDataStore @Inject constructor(
+         }
+     }
+ 
++    suspend fun setSteadyAudioClock(enabled: Boolean) {
++        com.nuvio.tv.ui.screens.player.SteadyAudioClock.enabledByPreference = enabled
++        store().edit { prefs ->
++            prefs[steadyAudioClockKey] = enabled
++        }
++    }
++
+     suspend fun setDtsHdTvPassthrough(enabled: Boolean) {
+         store().edit { prefs ->
+             prefs[dtsHdTvPassthroughKey] = enabled
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlaybackSpeedAwareAudioSink.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlaybackSpeedAwareAudioSink.kt
+index cf5465f..714f223 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlaybackSpeedAwareAudioSink.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlaybackSpeedAwareAudioSink.kt
+@@ -76,6 +76,10 @@ internal class PlaybackSpeedAwareAudioSink(
+     private val ac3AccessUnits = Ac3AccessUnits()
+     private val iecSink: IecPassthroughAudioSink? = sink as? IecPassthroughAudioSink
+     private val monitor = PlaybackAudioSinkMonitor(platformSink, iecSink, reducedStartThresholdFrames)
++    private val steadyClock = SteadyAudioClock()
++
++    @Volatile
++    private var isPlaying: Boolean = false
+ 
+     @Volatile
+     private var isCurrentlyPassthrough: Boolean = false
+@@ -214,22 +218,27 @@ internal class PlaybackSpeedAwareAudioSink(
+             isEncodedPassthroughCandidate(inputFormat) && !shouldRejectDirectPlayback(inputFormat)
+         faultInjectFiredForCurrentConfig = false
+         monitor.onTrackReset()
++        steadyClock.onTrackConfigured()
+         super.configure(inputFormat, specifiedBufferSize, outputChannels)
+         passthroughPacer.setIecPacked(iecSink?.isIecActive == true)
+         armForwardAnchor(armedBy = "configure")
+     }
+ 
+     override fun play() {
++        isPlaying = true
+         passthroughPacer.onPlay(nowMs())
+         super.play()
+     }
+ 
+     override fun pause() {
++        isPlaying = false
++        steadyClock.reset()
+         passthroughPacer.onPause(nowMs())
+         super.pause()
+     }
+ 
+     override fun flush() {
++        steadyClock.reset()
+         passthroughPacer.onTimelineReset(nowMs())
+         monitor.onTrackReset()
+         super.flush()
+@@ -237,6 +246,8 @@ internal class PlaybackSpeedAwareAudioSink(
+     }
+ 
+     override fun reset() {
++        isPlaying = false
++        steadyClock.reset()
+         passthroughPacer.onReset()
+         super.reset()
+     }
+@@ -248,6 +259,7 @@ internal class PlaybackSpeedAwareAudioSink(
+     }
+ 
+     override fun handleDiscontinuity() {
++        steadyClock.reset()
+         passthroughPacer.onTimelineReset(nowMs())
+         super.handleDiscontinuity()
+     }
+@@ -296,7 +308,9 @@ internal class PlaybackSpeedAwareAudioSink(
+     }
+ 
+     override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
+-        val sinkPositionUs = super.getCurrentPositionUs(sourceEnded)
++        val rawPositionUs = super.getCurrentPositionUs(sourceEnded)
++        val smoothActive = isPlaying && playbackSpeed == 1f && !sourceEnded && !isIecHbrActive()
++        val sinkPositionUs = steadyClock.smooth(rawPositionUs, smoothActive)
+         monitor.onPositionRead(sinkPositionUs, playbackSpeed)
+         if (!passthroughPacer.appliesTo(currentInputFormat)) {
+             return sinkPositionUs
+@@ -305,7 +319,9 @@ internal class PlaybackSpeedAwareAudioSink(
+     }
+ 
+     override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
++        val prevSpeed = playbackSpeed
+         playbackSpeed = normalizeSpeed(playbackParameters.speed)
++        if (playbackSpeed != prevSpeed) steadyClock.reset()
+         var shouldNotify = markPcmFallbackIfNeeded(currentInputFormat, playbackSpeed)
+         // Going above 1x latches forcePcm for the session. Clear it when back at 1.0x
+         // so passthrough can recover (unless recovery built us with forcePcm).
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/SteadyAudioClock.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/SteadyAudioClock.kt
+new file mode 100644
+index 0000000..b750bad
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/SteadyAudioClock.kt
+@@ -0,0 +1,158 @@
++package com.nuvio.tv.ui.screens.player
++
++import android.os.SystemClock
++import androidx.media3.exoplayer.audio.AudioSink
++import kotlin.math.abs
++
++/**
++ * Wall-clock-anchored PLL smoother for DefaultAudioSink.getCurrentPositionUs().
++ *
++ * On Fire OS 7 (Android 9) and similar Amlogic devices, Android's AudioTrack position
++ * advances in coarse ~10-20 ms steps on both System Passthrough and PCM. Because ExoPlayer
++ * uses the audio sink as the master clock for MediaCodecVideoRenderer, those steps pull
++ * 23.976 fps video frames across VSync boundaries and cause visible micro-judder on pans.
++ *
++ * This clock averages (rawAudioPosUs - monotonicWallUs) over a 4-second sliding window and
++ * slews the output gently toward that rolling mean, giving MediaCodecVideoRenderer a smooth
++ * (<1 ms jitter) monotonic clock with zero long-term A/V lip-sync drift.
++ *
++ * Disable at runtime for A/B testing via:
++ *   adb shell setprop debug.nuvio.steady_clock off
++ */
++internal class SteadyAudioClock(
++    private val wallClockUs: () -> Long = { SystemClock.elapsedRealtimeNanos() / 1_000L },
++) {
++    private val offsets = LongArray(OFFSET_SAMPLES)
++    private var offsetCount = 0
++    private var offsetNext = 0
++    private var offsetSum = 0L
++
++    private var lastSampleAtUs = UNSET
++    private var lastRawUs = UNSET
++    private var stillRawUs = UNSET
++    private var rawMovedAtUs = UNSET
++
++    private var lastOutUs = UNSET
++    private var lastOutWallUs = UNSET
++
++    @Volatile
++    private var propOverride: Boolean? = readPropertyOverride()
++
++    @Volatile
++    private var lastEffectiveEnabled: Boolean = isEffectivelyEnabled()
++
++    private fun isEffectivelyEnabled(): Boolean = propOverride ?: enabledByPreference
++
++    fun onTrackConfigured() {
++        propOverride = readPropertyOverride()
++        lastEffectiveEnabled = isEffectivelyEnabled()
++        reset()
++    }
++
++    fun reset() {
++        offsetCount = 0
++        offsetNext = 0
++        offsetSum = 0L
++        lastSampleAtUs = UNSET
++        lastRawUs = UNSET
++        stillRawUs = UNSET
++        rawMovedAtUs = UNSET
++        lastOutUs = UNSET
++        lastOutWallUs = UNSET
++    }
++
++    fun smooth(rawPosUs: Long, active: Boolean): Long {
++        val enabledNow = isEffectivelyEnabled()
++        if (enabledNow != lastEffectiveEnabled) {
++            lastEffectiveEnabled = enabledNow
++            reset()
++        }
++        if (!enabledNow || !active || rawPosUs == AudioSink.CURRENT_POSITION_NOT_SET || rawPosUs < 0L) {
++            if (!active) reset()
++            return rawPosUs
++        }
++
++        val nowUs = wallClockUs()
++
++        // Detect seeks / discontinuities or mid-playback stalls and snap cleanly.
++        val prevRaw = lastRawUs
++        if (prevRaw != UNSET && abs(rawPosUs - prevRaw) > JUMP_SNAP_US) {
++            reset()
++        }
++        if (rawPosUs != lastRawUs || rawMovedAtUs == UNSET) {
++            rawMovedAtUs = nowUs
++        }
++        if (offsetCount > 0 && nowUs - rawMovedAtUs > STALL_US) {
++            reset()
++        }
++        lastRawUs = rawPosUs
++
++        // Wait until AudioTrack actually starts advancing after a start/seek so we don't
++        // extrapolate forward while the hardware buffer is still priming at its initial head.
++        if (offsetCount == 0) {
++            if (stillRawUs == UNSET) stillRawUs = rawPosUs
++            if (rawPosUs == stillRawUs) return rawPosUs
++        }
++
++        // Record a new (rawPosUs - nowUs) offset sample every 100 ms into a 4 s ring buffer.
++        if (lastSampleAtUs == UNSET || nowUs - lastSampleAtUs >= SAMPLE_INTERVAL_US) {
++            val sample = rawPosUs - nowUs
++            if (offsetCount < OFFSET_SAMPLES) {
++                offsets[offsetNext] = sample
++                offsetSum += sample
++                offsetCount++
++            } else {
++                offsetSum -= offsets[offsetNext]
++                offsets[offsetNext] = sample
++                offsetSum += sample
++            }
++            offsetNext = (offsetNext + 1) % OFFSET_SAMPLES
++            lastSampleAtUs = nowUs
++        }
++
++        val targetUs = (nowUs + offsetSum / offsetCount).coerceAtLeast(0L)
++
++        val outUs = if (lastOutUs == UNSET || lastOutWallUs == UNSET) {
++            targetUs
++        } else {
++            val wallDeltaUs = (nowUs - lastOutWallUs).coerceAtLeast(0L)
++            val predictedUs = lastOutUs + wallDeltaUs
++            val errorUs = targetUs - predictedUs
++            // Gentle proportional slew toward the rolling mean: absorbs drift without
++            // introducing step jumps, and stays strictly monotonic during forward play.
++            val maxCorrectionUs = (wallDeltaUs / 20L).coerceIn(50L, MAX_SLEW_STEP_US)
++            val correctionUs = (errorUs / 8L).coerceIn(-maxCorrectionUs, maxCorrectionUs)
++            (predictedUs + correctionUs).coerceAtLeast(lastOutUs)
++        }
++
++        lastOutUs = outUs
++        lastOutWallUs = nowUs
++        return outUs
++    }
++
++    companion object {
++        private const val PROP_NAME = "debug.nuvio.steady_clock"
++        private const val UNSET = Long.MIN_VALUE
++        private const val SAMPLE_INTERVAL_US = 100_000L // 100 ms
++        private const val OFFSET_SAMPLES = 40           // 4.0 s window
++        private const val JUMP_SNAP_US = 500_000L       // 500 ms jump -> seek/discontinuity
++        private const val STALL_US = 1_000_000L         // 1.0 s frozen head -> stall
++        private const val MAX_SLEW_STEP_US = 1_500L     // max 1.5 ms slew per read
++
++        @Volatile
++        var enabledByPreference: Boolean = true
++
++        fun readPropertyOverride(): Boolean? {
++            val value = runCatching {
++                Class.forName("android.os.SystemProperties")
++                    .getMethod("get", String::class.java)
++                    .invoke(null, PROP_NAME) as? String
++            }.getOrNull()
++            return when {
++                value.equals("off", ignoreCase = true) || value == "0" -> false
++                value.equals("on", ignoreCase = true) || value == "1" -> true
++                else -> null
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackAudioSettings.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackAudioSettings.kt
+index de5d09a..8176478 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackAudioSettings.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackAudioSettings.kt
+@@ -292,6 +292,13 @@ private fun SurroundSettingsRows(
+         onToggle = { onUpdate { setUseSystemPassthrough(!settings.useSystemPassthrough) } },
+         enabled = enabled
+     )
++    SettingsToggleRow(
++        title = stringResource(R.string.audio_steady_clock),
++        subtitle = stringResource(R.string.audio_steady_clock_sub),
++        checked = settings.steadyAudioClock,
++        onToggle = { onUpdate { setSteadyAudioClock(!settings.steadyAudioClock) } },
++        enabled = enabled
++    )
+     val tvArcOutput = remember { TvArcAudioOutput.isActive(context) }
+     if (tvArcOutput) {
+         SettingsActionRow(
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSettingsViewModel.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSettingsViewModel.kt
+index 1c84222..41c36ff 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSettingsViewModel.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSettingsViewModel.kt
+@@ -191,6 +191,10 @@ class PlaybackSettingsViewModel @Inject constructor(
+         playerSettingsDataStore.setUseSystemPassthrough(enabled)
+     }
+ 
++    suspend fun setSteadyAudioClock(enabled: Boolean) {
++        playerSettingsDataStore.setSteadyAudioClock(enabled)
++    }
++
+     suspend fun setDtsHdTvPassthrough(enabled: Boolean) {
+         playerSettingsDataStore.setDtsHdTvPassthrough(enabled)
+     }
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/SettingsSearchIndex.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/SettingsSearchIndex.kt
+index d537403..a49fff3 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/settings/SettingsSearchIndex.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/SettingsSearchIndex.kt
+@@ -165,6 +165,7 @@ internal val SETTINGS_SEARCH_ENTRIES: List<SettingsSearchEntry> = listOf(
+     SettingsSearchEntry(R.string.audio_surround_transcode_denied, R.string.audio_surround_transcode_denied_sub, SettingsCategory.PLAYBACK, playback = PlaybackSection.AUDIO, modes = SettingsSearchModes.ADVANCED),
+     SettingsSearchEntry(R.string.audio_surround_channel_target, 0, SettingsCategory.PLAYBACK, playback = PlaybackSection.AUDIO, modes = SettingsSearchModes.ADVANCED),
+     SettingsSearchEntry(R.string.audio_use_system_passthrough, R.string.audio_use_system_passthrough_sub, SettingsCategory.PLAYBACK, playback = PlaybackSection.AUDIO, modes = SettingsSearchModes.ADVANCED, keywords = listOf("passthrough", "bitstream", "atmos")),
++    SettingsSearchEntry(R.string.audio_steady_clock, R.string.audio_steady_clock_sub, SettingsCategory.PLAYBACK, playback = PlaybackSection.AUDIO, modes = SettingsSearchModes.ADVANCED, keywords = listOf("jitter", "drift", "clock", "smooth", "stutter")),
+     SettingsSearchEntry(R.string.audio_dtshd_tv_passthrough, R.string.audio_dtshd_tv_passthrough_sub, SettingsCategory.PLAYBACK, playback = PlaybackSection.AUDIO, modes = SettingsSearchModes.ADVANCED),
+     SettingsSearchEntry(R.string.audio_surround_reset_iec_probe, R.string.audio_surround_reset_iec_probe_sub, SettingsCategory.PLAYBACK, playback = PlaybackSection.AUDIO, modes = SettingsSearchModes.ADVANCED),
+     SettingsSearchEntry(R.string.audio_forget_rejections_title, R.string.audio_forget_rejections_sub, SettingsCategory.PLAYBACK, playback = PlaybackSection.AUDIO, modes = SettingsSearchModes.ADVANCED),
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index b0a29a8..618d88b 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -977,6 +977,8 @@
+     <string name="audio_tunneled_sub_prefer_app">Not available while Decoder priority is set to Prefer app decoders</string>
+     <string name="audio_use_system_passthrough">System Passthrough</string>
+     <string name="audio_use_system_passthrough_sub">Sends TrueHD, DTS-HD and DTS to your receiver through Android (System path) instead of Nuvio Arc (IEC path). Depending on your device and audio setup, this can limit DTS-HD and DTS:X to standard DTS or leave them with no sound. Use it only if lossless formats produce noise, drift, or no audio.</string>
++    <string name="audio_steady_clock">Steady Audio Clock</string>
++    <string name="audio_steady_clock_sub">Smooths out uneven audio timing from Android to reduce jerky motion and dropped frames on 24p movies.</string>
+     <string name="audio_dtshd_tv_passthrough">DTS-HD and DTS:X passthrough</string>
+     <string name="audio_dtshd_tv_passthrough_sub">Choose TV passthrough if your soundbar shows plain DTS or plays nothing on DTS-HD or DTS:X films.</string>
+     <string name="audio_dtshd_tv_passthrough_standard">Standard</string>
