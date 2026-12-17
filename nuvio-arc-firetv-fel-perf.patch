@@ -14,10 +14,10 @@ diff --git a/app/src/main/cpp/firetvfel/dvfelplay/include/dvfelplay.h b/app/src/
 diff --git a/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp b/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
 --- a/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
 +++ b/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
-@@ -605,18 +605,28 @@
+@@ -604,19 +604,29 @@
+ // calls fn(nal, size) for each NAL unit (without start code) of an Annex-B
  // buffer; trailing zero bytes (of a following 4-byte start code) are not part
  // of the unit
- template<typename F>
 +static inline size_t FindStartCode(const uint8_t* p, size_t pos, size_t size)
 +{
 +  while (pos + 3 <= size)
@@ -33,6 +33,7 @@ diff --git a/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp b/app/src/ma
 +  return size;
 +}
 +
+ template<typename F>
  void ForEachNal(const uint8_t* p, size_t size, F fn)
  {
 -  size_t i = 0;
