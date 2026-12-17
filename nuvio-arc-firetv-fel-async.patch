@@ -1,0 +1,83 @@
+diff --git a/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp b/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
+--- a/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
++++ b/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
+@@ -1013,32 +1013,36 @@
+       const uint8_t* sent = nal;
+       size_t sentSize = n;
+       const DoviData* converted = nullptr;
+-      DoviRpuOpaque* rpu = dovi_parse_unspec62_nalu(nal, n);
+-      const DoviRpuDataHeader* hdr = rpu ? dovi_rpu_get_header(rpu) : nullptr;
+-      // SC2: the Dolby Vision core composes with the original profile 7 RPU
+-      if (hdr && hdr->guessed_profile == 7 && !m_sc2)
+-      {
+-        // profile 8.1 with a no-op mapping (libdovi mode 2)
+-        if (dovi_convert_rpu_with_mode(rpu, 2) >= 0)
+-          converted = dovi_write_unspec62_nalu(rpu);
+-        if (converted && converted->data && converted->len)
++      // SC2: the Dolby Vision core composes with the original profile 7 RPU,
++      // so skip parsing/converting the RPU on ExoPlayer's playback thread.
++      if (!m_sc2)
++      {
++        DoviRpuOpaque* rpu = dovi_parse_unspec62_nalu(nal, n);
++        const DoviRpuDataHeader* hdr = rpu ? dovi_rpu_get_header(rpu) : nullptr;
++        if (hdr && hdr->guessed_profile == 7)
+         {
+-          sent = converted->data;
+-          sentSize = converted->len;
++          // profile 8.1 with a no-op mapping (libdovi mode 2)
++          if (dovi_convert_rpu_with_mode(rpu, 2) >= 0)
++            converted = dovi_write_unspec62_nalu(rpu);
++          if (converted && converted->data && converted->len)
++          {
++            sent = converted->data;
++            sentSize = converted->len;
++          }
++          else
++          {
++            ok = false;
++          }
+         }
+-        else
++        else if (!hdr)
+         {
+           ok = false;
+         }
+-      }
+-      else if (!hdr)
+-      {
+-        ok = false;
+-      }
+-      if (hdr)
+-        dovi_rpu_free_header(hdr);
+-      if (rpu)
+-        dovi_rpu_free(rpu);
++        if (hdr)
++          dovi_rpu_free_header(hdr);
++        if (rpu)
++          dovi_rpu_free(rpu);
++      }
+       m_out.insert(m_out.end(), START_CODE, START_CODE + 4);
+       m_out.insert(m_out.end(), sent, sent + sentSize);
+       m_pendingCrcValid = RpuTailCrc(sent, sentSize, m_pendingCrc);
+@@ -1097,7 +1101,7 @@
+ 
+   ++m_commits;
+   std::shared_ptr<felgpu_meta> meta;
+-  if (!m_pendingRpu.empty())
++  if (!m_sc2 && !m_pendingRpu.empty())
+     meta = ParseRpu(m_pendingRpu.data(), m_pendingRpu.size(), m_lastMeta);
+   if (meta)
+     m_lastMeta = meta;
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
+@@ -4028,7 +4028,8 @@
+             if (vc1RestampRenderer::class.java == MediaCodecVideoRenderer::class.java) {
+                 val videoCodecAdapterFactory = if (fireTvFelActive) {
+                     com.nuvio.tv.core.player.firetvfel.FireTvFelCodecAdapterFactory(
+-                        androidx.media3.exoplayer.mediacodec.SynchronousMediaCodecAdapter.Factory()
++                        androidx.media3.exoplayer.mediacodec.DefaultMediaCodecAdapterFactory(context)
++                            .forceEnableAsynchronous()
+                     )
+                 } else {
+                     getCodecAdapterFactory()
