@@ -15,7 +15,8 @@ jobs:
         
       - name: Apply Steady Audio Clock patch
         run: git apply nuvio-arc-steady-audio-clock.patch
-             git apply nuvio-arc-firetv-fel-async.patch
+      - name: Apply Async patch
+        run: git apply nuvio-arc-firetv-fel-async.patch
         
       - name: Set up JDK 17
         uses: actions/setup-java@v4
