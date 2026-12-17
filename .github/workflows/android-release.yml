@@ -44,7 +44,8 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-
+      - name: Apply Steady Audio Clock patch
+        run: git apply nuvio-arc-steady-audio-clock.patch
       - name: Validate release tooling
         run: |
           bash -n scripts/generate-release-notes.sh scripts/release-metadata.sh
