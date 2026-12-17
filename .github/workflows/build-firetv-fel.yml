@@ -16,7 +16,7 @@ jobs:
       - name: Apply Steady Audio Clock patch
         run: git apply nuvio-arc-steady-audio-clock.patch
 
-      -name: Apply Tunneling Patch
+      - name: Apply Tunneling Patch
        run: git apply nuvio-arc-firetv-fel-tunneling.patch
         
       - name: Apply Async patch
