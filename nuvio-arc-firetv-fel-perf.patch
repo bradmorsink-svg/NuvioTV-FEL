@@ -1,0 +1,249 @@
+diff --git a/app/src/main/cpp/firetvfel/dvfelplay/include/dvfelplay.h b/app/src/main/cpp/firetvfel/dvfelplay/include/dvfelplay.h
+--- a/app/src/main/cpp/firetvfel/dvfelplay/include/dvfelplay.h
++++ b/app/src/main/cpp/firetvfel/dvfelplay/include/dvfelplay.h
+@@ -167,6 +167,9 @@
+  */
+ DVFP_EXPORT int dvfp_filter(dvfp* h, const uint8_t* in, size_t size, const uint8_t** out,
+                             size_t* out_size);
++/* zero-copy in-place variant for mutable buffers (fast path on SC2) */
++DVFP_EXPORT int dvfp_filter_inplace(dvfp* h, uint8_t* buf, size_t size, size_t cap,
++                                    size_t* out_size);
+ /* the last filtered access unit was queued to the decoder with this pts (us) */
+ DVFP_EXPORT void dvfp_commit(dvfp* h, int64_t pts_us);
+ /* the last filtered access unit was not queued (it is filtered again) */
+diff --git a/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp b/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
+--- a/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
++++ b/app/src/main/cpp/firetvfel/dvfelplay/src/dvfelplay.cpp
+@@ -605,18 +605,28 @@
+ // buffer; trailing zero bytes (of a following 4-byte start code) are not part
+ // of the unit
+ template<typename F>
++static inline size_t FindStartCode(const uint8_t* p, size_t pos, size_t size)
++{
++  while (pos + 3 <= size)
++  {
++    const uint8_t* z = static_cast<const uint8_t*>(memchr(p + pos, 0, size - 2 - pos));
++    if (!z)
++      return size;
++    const size_t idx = static_cast<size_t>(z - p);
++    if (p[idx + 1] == 0 && p[idx + 2] == 1)
++      return idx;
++    pos = idx + 1;
++  }
++  return size;
++}
++
+ void ForEachNal(const uint8_t* p, size_t size, F fn)
+ {
+-  size_t i = 0;
+-  // the first start code
+-  while (i + 3 <= size && !(p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1))
+-    i++;
++  size_t i = FindStartCode(p, 0, size);
+   while (i + 3 <= size)
+   {
+     const size_t start = i + 3;
+-    size_t j = start;
+-    while (j + 3 <= size && !(p[j] == 0 && p[j + 1] == 0 && p[j + 2] == 1))
+-      j++;
++    const size_t j = FindStartCode(p, start, size);
+     size_t end = j + 3 <= size ? j : size;
+     while (end > start && p[end - 1] == 0)
+       end--;
+@@ -830,6 +840,7 @@
+   void Stop();
+ 
+   int Filter(const uint8_t* in, size_t size, const uint8_t** out, size_t* outSize);
++  int FilterInPlace(uint8_t* buf, size_t size, size_t cap, size_t* outSize);
+   void Commit(int64_t pts);
+   void Drop();
+   void Flush();
+@@ -1081,6 +1092,104 @@
+   // the RPU goes as it is then; the EL is removed all the same
+   if (!ok && m_convertErrors++ < 10)
+     LOGW("RPU not converted to profile 8.1, passed unchanged");
++  return 0;
++}
++
++int dvfp::FilterInPlace(uint8_t* buf, size_t size, size_t cap, size_t* outSize)
++{
++  if (!m_sc2)
++  {
++    const uint8_t* out = nullptr;
++    size_t n = 0;
++    if (Filter(buf, size, &out, &n) != 0 || !out || n > cap)
++      return -1;
++    memmove(buf, out, n);
++    *outSize = n;
++    return 0;
++  }
++
++  Drop();
++  bool vcl = false, hasRpu = false;
++  size_t tail = SIZE_MAX;
++  size_t writePos = 0;
++  size_t prevPayloadEnd = 0;
++
++  size_t i = FindStartCode(buf, 0, size);
++  while (i + 3 <= size)
++  {
++    const size_t scStart = (i > prevPayloadEnd && buf[i - 1] == 0) ? (i - 1) : i;
++    const size_t start = i + 3;
++    const size_t j = FindStartCode(buf, start, size);
++    size_t end = j + 3 <= size ? j : size;
++    while (end > start && buf[end - 1] == 0)
++      end--;
++    prevPayloadEnd = end;
++    i = j;
++    if (end <= start)
++      continue;
++
++    const uint8_t* nal = buf + start;
++    const size_t n = end - start;
++    const int type = n >= 2 ? NalType(nal) : -1;
++
++    if (type == 36 || type == 37)
++    {
++      if (tail == SIZE_MAX)
++        tail = writePos;
++    }
++    else if (type != 63)
++    {
++      tail = SIZE_MAX;
++    }
++    if (type >= 0 && type < 32)
++      vcl = true;
++
++    if (type == 63)
++    {
++      if (mode == DVFP_MODE_FEL && n > 4)
++      {
++        m_pendingEl.insert(m_pendingEl.end(), START_CODE, START_CODE + 4);
++        m_pendingEl.insert(m_pendingEl.end(), nal + 2, nal + n);
++      }
++      continue;
++    }
++
++    if (type == 62)
++    {
++      m_pendingRpu.assign(nal, nal + n);
++      m_pendingCrcValid = RpuTailCrc(nal, n, m_pendingCrc);
++      hasRpu = true;
++      m_lastRpuIn = m_pendingRpu;
++      m_lastRpuOut = m_pendingRpu;
++      m_lastCrcValid = m_pendingCrcValid;
++      m_lastCrc = m_pendingCrc;
++    }
++
++    const size_t chunkLen = end - scStart;
++    if (writePos != scStart)
++      memmove(buf + writePos, buf + scStart, chunkLen);
++    writePos += chunkLen;
++  }
++
++  if (vcl && !hasRpu && !m_lastRpuOut.empty())
++  {
++    const size_t insertLen = 4 + m_lastRpuOut.size();
++    if (writePos + insertLen > cap)
++      return -1;
++    const size_t at = tail == SIZE_MAX ? writePos : tail;
++    if (at < writePos)
++      memmove(buf + at + insertLen, buf + at, writePos - at);
++    memcpy(buf + at, START_CODE, 4);
++    memcpy(buf + at + 4, m_lastRpuOut.data(), m_lastRpuOut.size());
++    writePos += insertLen;
++    m_pendingRpu = m_lastRpuIn;
++    m_pendingCrcValid = m_lastCrcValid;
++    m_pendingCrc = m_lastCrc;
++    if (m_rpuRepeated++ < 5)
++      LOGI("access unit without an RPU: the last one repeated");
++  }
++
++  *outSize = writePos;
+   return 0;
+ }
+ 
+@@ -2767,6 +2876,17 @@
+   return h->Filter(in, size, out, out_size);
+ }
+ 
++int dvfp_filter_inplace(dvfp* h, uint8_t* buf, size_t size, size_t cap, size_t* out_size)
++{
++  if (!h || !buf || !out_size || size > cap)
++  {
++    if (out_size)
++      *out_size = size;
++    return -1;
++  }
++  return h->FilterInPlace(buf, size, cap, out_size);
++}
++
+ void dvfp_commit(dvfp* h, int64_t pts_us)
+ {
+   if (h)
+diff --git a/app/src/main/cpp/firetvfel/nuvio_firetv_fel.cpp b/app/src/main/cpp/firetvfel/nuvio_firetv_fel.cpp
+--- a/app/src/main/cpp/firetvfel/nuvio_firetv_fel.cpp
++++ b/app/src/main/cpp/firetvfel/nuvio_firetv_fel.cpp
+@@ -92,9 +92,8 @@
+       publishLevels(env, requestedLevels, levels);
+     return result;
+   }
+-  const uint8_t *out = nullptr;
+   size_t outSize = 0;
+-  if (dvfp_filter(s->fel, bytes, size, &out, &outSize) != 0 || !out ||
++  if (dvfp_filter_inplace(s->fel, bytes, size, static_cast<size_t>(cap - offset), &outSize) != 0 ||
+       outSize > static_cast<size_t>(cap - offset)) {
+     dvfp_drop(s->fel);
+     fail(env, "FEL input filtering failed");
+@@ -102,7 +101,6 @@
+   }
+   if (requestedLevels && dvfp_read_filtered_levels(s->fel, &levels))
+     publishLevels(env, requestedLevels, levels);
+-  memmove(bytes, out, outSize);
+   s->pending = true;
+   return static_cast<jint>(outSize);
+ }
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/DecodeOrderPtsVideoRenderer.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/DecodeOrderPtsVideoRenderer.kt
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/DecodeOrderPtsVideoRenderer.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/DecodeOrderPtsVideoRenderer.kt
+@@ -44,6 +44,7 @@
+     private val dav1dLoaded: () -> Boolean = { false },
+     private val close: com.nuvio.tv.core.player.VideoCodecClose? = null,
+     private val isInBackgroundProvider: () -> Boolean = { false },
++    private val fireTvFelActive: Boolean = false,
+ ) : MediaCodecVideoRenderer(builder) {
+ 
+     private val startupGate = HardwareVideoStartupGate(
+@@ -194,6 +195,19 @@
+         return wasConsumed
+     }
+ 
++    override fun shouldDropOutputBuffer(
++        earlyUs: Long,
++        elapsedRealtimeUs: Long,
++        isLastBuffer: Boolean
++    ): Boolean {
++        // Dual-instance HEVC decoding on Fire TV Cube 3 SC2 (4K BL + 1080p EL) can briefly
++        // add 30-100ms decode jitter on heavy frames even while sustaining full 24fps throughput.
++        if (fireTvFelActive) {
++            return earlyUs < -120_000L && !isLastBuffer
++        }
++        return super.shouldDropOutputBuffer(earlyUs, elapsedRealtimeUs, isLastBuffer)
++    }
++
+     override fun onEnabled(joining: Boolean, mayRenderStartOfStream: Boolean) {
+         super.onEnabled(joining, mayRenderStartOfStream)
+         // After super.onEnabled(), which releases a retained codec when tunneling changes.
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
+@@ -4053,7 +4053,8 @@
+                         vendorUnstablePts,
+                         { softwareAv1Index != null && dav1dLoaded() },
+                         videoCodecClose,
+-                        isInBackgroundProvider
++                        isInBackgroundProvider,
++                        fireTvFelActive
+                     )
+                 )
+             } else {
