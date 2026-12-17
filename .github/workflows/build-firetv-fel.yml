@@ -44,6 +44,9 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:assembleFullDebug -PnuvioAppIdSuffix=.fel --no-daemon
 
+      - name: Enable AI Scout
+        run: echo "SCOUT_ENABLED=true" >> local.properties
+
       - name: Verify FEL native libraries in APK
         run: |
           unzip -l app/build/outputs/apk/full/debug/app-full-armeabi-v7a-debug.apk | grep -E "libnuvio_firetv_fel\.so|libdvfelplay\.so"
