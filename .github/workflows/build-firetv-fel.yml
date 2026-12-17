@@ -38,15 +38,15 @@ jobs:
             "build-tools;36.0.0" \
             "cmake;3.22.1" \
             "ndk;29.0.14206865"
+            
+      - name: Enable AI Scout
+        run: echo "SCOUT_ENABLED=true" >> local.properties
 
       - name: Build armeabi-v7a APK
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleFullDebug -PnuvioAppIdSuffix=.fel --no-daemon
-
-      - name: Enable AI Scout
-        run: echo "SCOUT_ENABLED=true" >> local.properties
-
+          CI_USE_DEBUG_SIGNING=true ./gradlew :app:assembleFullRelease -PnuvioAppIdSuffix=.fel
+      
       - name: Verify FEL native libraries in APK
         run: |
           unzip -l app/build/outputs/apk/full/debug/app-full-armeabi-v7a-debug.apk | grep -E "libnuvio_firetv_fel\.so|libdvfelplay\.so"
@@ -55,4 +55,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nuvio-arc-firetv-cube3-fel-apk
-          path: app/build/outputs/apk/full/debug/app-full-armeabi-v7a-debug.apk
+          path: app/build/outputs/apk/full/release/app-full-armeabi-v7a-release.apk
