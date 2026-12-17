@@ -41,7 +41,7 @@ jobs:
             
       - name: Enable AI Scout
         run: echo "SCOUT_ENABLED=true" >> local.properties
-
+             echo "TMDB_API_KEY=${{ secrets.TMDB_API_KEY }}" >> local.properties
       - name: Build armeabi-v7a APK
         run: |
           chmod +x gradlew
